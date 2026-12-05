@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import re
 import socket
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
@@ -104,11 +105,29 @@ class Sample:
 # Backend local (psutil)
 # --------------------------------------------------------------------------
 
+def _rss_por_ps(pids: list[int]) -> int:
+    """RSS en bytes según `ps`, para procesos que psutil no puede leer.
+
+    En macOS psutil no entrega la memoria de procesos de otro usuario (LM Studio
+    corre en una cuenta y el banco en otra); `ps` sí. En Windows no hay `ps` y
+    devuelve 0.
+    """
+    try:
+        salida = subprocess.run(
+            ["ps", "-o", "rss=", "-p", ",".join(map(str, pids))],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    return sum(int(x) for x in salida.split() if x.isdigit()) * 1024
+
+
 def _read_local() -> Sample:
     vm = psutil.virtual_memory()
     sw = psutil.swap_memory()
     engine = 0.0
     found = False
+    sin_permiso: list[int] = []
     for proc in psutil.process_iter(["name", "exe", "memory_info"]):
         try:
             # Hay que mirar la ruta completa, no solo el nombre: los procesos
@@ -122,8 +141,15 @@ def _read_local() -> Sample:
                 if mem:
                     engine += mem.rss
                     found = True
+                else:
+                    sin_permiso.append(proc.pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
+    if sin_permiso:
+        otros = _rss_por_ps(sin_permiso)
+        if otros:
+            engine += otros
+            found = True
     try:
         load1 = psutil.getloadavg()[0]
     except (AttributeError, OSError):
